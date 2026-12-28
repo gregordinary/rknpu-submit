@@ -9,69 +9,71 @@ frequency.
 
 ## About rknpu-submit
 
-rknpu-submit is a submit provider for [`librocketnpu`](https://github.com/gregordinary/rocket-userspace)
-that drives the Rockchip NPU through the `rknpu` driver, the BSP kernel driver most Rockchip
-images ship.
+rknpu-submit lets [`librocketnpu`](https://github.com/gregordinary/rocket-userspace) use the
+Rockchip NPU through the `rknpu` driver, the BSP kernel driver that most Rockchip images ship.
 
-`librocketnpu` drives the mainline `accel/rocket` device. Most Rockchip distributions ship the
-BSP kernel instead, where the NPU is an `rknpu` DRM render node. This provider implements
-`librocketnpu`'s [submit seam](#terms), `rocket_npu.h`, against the `rknpu` driver's GPL ioctl
-interface. The CNA→CORE→DPU register programs `librocketnpu` emits then run on a BSP kernel
-unchanged. The frontends built on it, the `ggml`, TFLite and ONNX Runtime ones, run unchanged too.
+`librocketnpu` drives the mainline `accel/rocket` device. Most Rockchip distributions ship the BSP
+kernel instead, where the NPU is an `rknpu` DRM render node. rknpu-submit is a submit provider: it
+implements `librocketnpu`'s [submit seam](#terms), `rocket_npu.h`, with the `rknpu` driver's GPL
+ioctl interface.
+
+Once you build `librocketnpu` with the provider, the CNA→CORE→DPU register programs it emits run on a
+BSP kernel unchanged. The `ggml`, TFLite and ONNX Runtime frontends built on it run unchanged too.
 
 The two paths agree. The same register program produces byte-identical output through both
 drivers, checked against a host reference at matmul shapes (M×K×N) 4×32×16 and 64×256×256
 [HW sweep].
 
-The provider is version 0.1.0. Its CMake package declares `SameMinorVersion` compatibility, so a
-consumer that asks for `0.1` gets a 0.1.x release.
+The provider is version 0.1.0. Its CMake package declares `SameMinorVersion` compatibility, so
+asking for `0.1` gets you a 0.1.x release.
 
 ## Driver support
 
 | `rknpu` driver | Support |
 |---|---|
 | 0.9.7 and later, DRM render node | Supported. |
-| 0.9.6, DRM render node | Supported, without `RKNPU_IOVA_TIGHT`. The provider says so once per process. |
-| Below 0.9.6 | Not supported. `rocket_open()` refuses and names the version it found. |
-| The misc `/dev/rknpu` node, any version | Not supported. `rocket_open()` refuses and names the build. |
+| 0.9.6, DRM render node | Supported, without `RKNPU_IOVA_TIGHT`. The provider prints a note about it once per process. |
+| Below 0.9.6 | Not supported. `rocket_open()` refuses, and the error gives the version it found. |
+| The misc `/dev/rknpu` node, any version | Not supported. `rocket_open()` refuses, and the error gives the kernel option behind that node. |
 
-Validated on the RK3588 with 0.9.8 (see [Validation](#validation)). The driver's releases are
-0.9.6 on 2024-03-18, 0.9.7 on 2024-04-24 and 0.9.8 on 2024-08-28. 0.9.8 was the newest release
-when this was validated.
+The provider is validated on the RK3588 with 0.9.8 (see [Validation](#validation)), the newest
+release at the time. The driver's releases are 0.9.6 on 2024-03-18, 0.9.7 on 2024-04-24 and 0.9.8 on
+2024-08-28.
 
-The provider reads the driver's version at open:
+The provider reads the driver's version when it opens the device:
 
-- **Below 0.9.6.** 0.9.6 lengthened `rknpu_mem_create` and re-purposed a field of
-  `rknpu_submit`, and this provider writes only the later forms. The longer allocation structure
-  does not by itself fail on the DRM render node. Its ioctl dispatch matches a command by number
-  and hands an older driver the prefix it knows. What an older driver does with the
-  re-purposed submit field is not established, and no driver below 0.9.6 has run the provider.
-  The provider refuses at open with one message.
-- **0.9.6.** The flag `RKNPU_IOVA_TIGHT` sets arrived in 0.9.7, and an older driver accepts it
-  and ignores it. The provider withholds it, and buffers take the generic mapping path described
-  under [`RKNPU_IOVA_TIGHT`](#rknpu_iova_tight).
-- **0.9.7 and 0.9.8.** The 0.9.8 release left the user-facing interface unchanged, so 0.9.7 is
-  supported by construction. It is untested on hardware [expected].
+- **Below 0.9.6.** The provider refuses at open with one message. Driver 0.9.6 lengthened
+  `rknpu_mem_create` and re-purposed a field of `rknpu_submit`, and the provider only writes the
+  later forms. The longer allocation structure doesn't fail by itself on the DRM render node. Its
+  ioctl dispatch matches a command by number and gives an older driver the prefix it knows. It isn't
+  known what an older driver does with the re-purposed submit field, and no driver below 0.9.6 has
+  run the provider.
+- **0.9.6.** `RKNPU_IOVA_TIGHT` sets a flag that arrived in 0.9.7, and an older driver accepts the
+  flag and ignores it. The provider therefore leaves it out, and buffers use the generic mapping
+  path described under [`RKNPU_IOVA_TIGHT`](#rknpu_iova_tight).
+- **0.9.7 and 0.9.8.** The 0.9.8 release didn't change the user-facing interface, so 0.9.7 is
+  supported by construction. It hasn't been tested on hardware [expected].
 
-The structure-level differences behind these thresholds are in `src/rknpu_uapi.h`.
+`src/rknpu_uapi.h` has the structure-level differences behind these thresholds.
 
-The kernel configuration decides which node the driver presents.
-`CONFIG_ROCKCHIP_RKNPU_DRM_GEM`, the default, registers a DRM render node under `/dev/dri/`. The
-provider finds it by its DRM driver name, `rknpu`, which is fixed across driver versions, because
-node numbering varies by board. `CONFIG_ROCKCHIP_RKNPU_DMA_HEAP` registers the misc `/dev/rknpu`
-instead. That build rejects `RKNPU_MEM_MAP` and cannot map a buffer into the process, so the
-provider cannot allocate on it [source-confirmed: BSP `rknpu_drv.c`, 0.9.8]. `rocket_open()`
-refuses the node with one message.
+The kernel configuration decides which node the driver creates. The default,
+`CONFIG_ROCKCHIP_RKNPU_DRM_GEM`, registers a DRM render node under `/dev/dri/`. The provider finds
+it by its DRM driver name, `rknpu`, which is the same in every driver version. The node number
+varies by board.
+
+`CONFIG_ROCKCHIP_RKNPU_DMA_HEAP` registers the misc `/dev/rknpu` instead. That build rejects
+`RKNPU_MEM_MAP` and can't map a buffer into the process, so the provider can't allocate on it
+[source-confirmed: BSP `rknpu_drv.c`, 0.9.8]. `rocket_open()` refuses the node with one message.
 
 ## Terms
 
-The terms this README uses that the kernel's and the frontends' documentation does not define:
+This README uses some terms that the kernel's and the frontends' documentation doesn't define:
 
 | Term | Definition | Source | Nearest standard term |
 |---|---|---|---|
-| CBUF | Convolution buffer. The on-chip buffer of an NPU core that holds the feature data and weights the core computes on. | NVDLA | |
+| CBUF | Convolution buffer. The on-chip buffer of an NPU core that contains the feature data and weights the core computes on. | NVDLA | |
 | Chained batch | Several register programs submitted as one job, each program's trailer linking to the next, so the NPU runs them from one kick. | Coined | Command-buffer chaining |
-| IOVA window | The range of I/O virtual addresses (IOVA) through which the NPU reaches its buffers. Every buffer an NPU job uses takes a range in it. | Coined | IOMMU address space |
+| IOVA window | The range of I/O virtual addresses (IOVA) through which the NPU accesses its buffers. Every buffer an NPU job uses takes a range in it. | Coined | IOMMU address space |
 | Operand reuse | A task reading an operand that the previous task left in the CBUF, instead of loading it again from memory. | Coined | Data reuse |
 | Provider | A library that implements the submit seam for one kernel driver. `librocketnpu` builds the mainline `rocket` provider in, and this project is the `rknpu` one. | Coined | Driver backend |
 | Register program | The sequence of register writes that one NPU task executes, from the CNA through the CORE to the DPU. | Coined | Command buffer |
@@ -81,12 +83,12 @@ The terms this README uses that the kernel's and the frontends' documentation do
 
 - A Rockchip SoC running a BSP kernel with the `rknpu` driver 0.9.6 or later loaded. Validated
   on the RK3588 with 0.9.8.
-- Read and write access to the NPU device node. A DRM render node is conventionally
-  `root:render` mode `0660`.
+- Read and write access to the NPU device node. A DRM render node is usually owned by `root:render`,
+  with mode `0660`.
 - CMake 3.16 or later and a C11 compiler.
 - A `librocketnpu` checkout or installed package.
 
-Grant your account access to the device node once:
+Give your account access to the device node once:
 
 ```sh
 sudo usermod -aG render "$USER"
@@ -94,20 +96,20 @@ sudo usermod -aG render "$USER"
 id -nG | tr ' ' '\n' | grep -x render
 ```
 
-Where a step runs under `sudo`, use `sudo -E`: the plain form drops the `ROCKET_*` and `RKNPU_*`
+If you run a step under `sudo`, use `sudo -E`. Plain `sudo` drops the `ROCKET_*` and `RKNPU_*`
 settings and `GGML_BACKEND_PATH`.
 
-The build needs neither libdrm nor kernel headers, so it succeeds on a BSP image that ships no
-development headers. `src/rknpu_uapi.h` contains the provider's own copy of the `rknpu` uAPI.
-A `_Static_assert` on the size of each ioctl argument structure makes a copying error a build
+The build doesn't need libdrm or kernel headers, so it works on a BSP image that ships no
+development headers. `src/rknpu_uapi.h` contains the provider's own copy of the `rknpu` uAPI. A
+`_Static_assert` on the size of each ioctl argument structure turns a copying error into a build
 failure.
 
 ## Build and verify
 
 ### 1. Driver check
 
-The driver versions independently of the kernel it ships in, so read its version rather than
-inferring it. The two node flavors announce themselves differently, and `-i` matches both:
+The driver has its own version number, separate from the kernel's, so read it directly. The two
+kinds of node print different messages, and `-i` matches both:
 
 ```sh
 sudo journalctl -b -k | grep -i "Initialized rknpu"
@@ -115,16 +117,16 @@ sudo journalctl -b -k | grep -i "Initialized rknpu"
 # ... kernel: RKNPU fdab0000.npu: RKNPU: Initialized RKNPU driver: v0.9.8 for 20240828  <- DMA_HEAP build
 ```
 
-The second form is the misc-node build, which the provider does not support (see
+The second line comes from the misc-node build, which the provider doesn't support (see
 [Driver support](#driver-support)).
 
 The line prints once, when the driver probes, which is normally at boot. The journal keeps this
-boot's kernel messages. `dmesg` reads a fixed-size ring buffer that rolls over. On a board that
-has been up for days, it can return nothing for a driver that did probe. Where there is no
-journal, run `sudo dmesg | grep -i "Initialized rknpu"` instead, and read an empty result as
-unproven.
+boot's kernel messages, but `dmesg` reads a fixed-size ring buffer that rolls over. On a board
+that's been up for days, `dmesg` can return nothing even though the driver probed. If your board has
+no journal, run `sudo dmesg | grep -i "Initialized rknpu"` instead, and don't take an empty result
+as proof that the driver is missing.
 
-Sysfs names the driver behind each render node:
+Sysfs shows which driver is behind each render node:
 
 ```sh
 ls -l /sys/class/drm/renderD*/device/driver
@@ -132,12 +134,12 @@ ls -l /sys/class/drm/renderD*/device/driver
 ```
 
 The platform driver registers as `RKNPU` in capitals (`rknpu_drv.c` in the BSP driver tree), so
-sysfs paths take that spelling. The DRM driver name the provider matches is `rknpu`.
+sysfs paths use that spelling. The DRM driver name, which the provider looks for, is `rknpu`.
 
 ### 2. Provider build
 
-The provider compiles against `librocketnpu`'s headers, `rocket_npu.h` and
-`rocket_hw_profile.h`. Step 3 links the two together:
+The provider compiles against `librocketnpu`'s headers, `rocket_npu.h` and `rocket_hw_profile.h`.
+Linking the two together is step 3:
 
 ```sh
 cmake -S rknpu-submit -B build-rknpu \
@@ -145,12 +147,12 @@ cmake -S rknpu-submit -B build-rknpu \
 cmake --build build-rknpu -j
 ```
 
-Omit `ROCKETNPU_INCLUDE_DIR` to resolve an installed `rocketnpu` package instead. The archive is
+To use an installed `rocketnpu` package instead, leave out `ROCKETNPU_INCLUDE_DIR`. The archive is
 built position-independent, so it links into a shared object, the form a frontend drop-in takes.
 
 ### 3. `librocketnpu` build
 
-The consumer links the core library and the provider together:
+Point the `librocketnpu` build at the provider, so that anything linking the library gets both:
 
 ```sh
 cmake -S rocket-userspace -B build \
@@ -161,46 +163,46 @@ cmake --build build -j
 
 ### 4. Hardware test
 
-The test suite is the bring-up check, and it runs on the device:
+Run the test suite on the device to check the build:
 
 ```sh
 cd build && ctest --output-on-failure -j1 --timeout 300
 # 100% tests passed, 0 tests failed out of <n>
 ```
 
-Step 4 is the first step that opens the device, so it needs the device access from
-[Requirements](#requirements). Run the suite serially: every buffer it allocates takes a range
-in the one IOVA window the driver maps, and concurrent tests compete for it.
+Step 4 is the first step that opens the device, so your account needs the access from
+[Requirements](#requirements). Run the suite serially, as the command does. Every buffer it
+allocates takes a range in the one IOVA window the driver maps, and concurrent tests compete for it.
 
-On an RK3588 the RK3576 tests report `Skipped`, the suite's code for a part that is absent. The
-SigLIP, SAM and ModernBERT tests skip too, without their model weights. Two tests,
-`npu_klog_check` and `uapi_bo_lifetime_rocket`, read the kernel journal. If your account cannot
-read it, they skip. `npu_klog_check` fails the run on a job timeout or an IOMMU fault logged during it, so
-join `adm` to keep it:
+On an RK3588 the RK3576 tests report `Skipped`, because that part is absent. The SigLIP, SAM and
+ModernBERT tests also skip if you don't have their model weights. Two tests, `npu_klog_check` and
+`uapi_bo_lifetime_rocket`, read the kernel journal, and they skip if your account can't read it.
+`npu_klog_check` fails the run if a job timeout or an IOMMU fault is logged during it. To keep that
+check, join `adm`:
 
 ```sh
 sudo usermod -aG adm "$USER"   # then log out and back in
 ```
 
-`npu_klog_check` matches the `rknpu` driver's `job timeout`, `job abort` and
-`failed to wait job` lines as well as the mainline driver's message.
+`npu_klog_check` recognizes the `rknpu` driver's `job timeout`, `job abort` and `failed to wait job`
+lines as well as the mainline driver's message.
 
-After changing the provider, rebuild the whole consumer tree. A provider-only rebuild leaves the
-suite's executables linked against the previous archive.
+After changing the provider, rebuild everything that links it. If you only rebuild the provider, the
+suite's executables stay linked against the previous archive.
 
 ## Troubleshooting
 
 ### No device found
 
-Most often the node is present and this process cannot open it. The provider prints what each
-node answered, and that line says which case you have.
+Usually the node is there but your process can't open it. The provider scans the device nodes and
+prints what it found at each one, and that line tells you which case you have.
 
-**`Permission denied`.** The node exists and refused this process. Join the `render` group as in
-[Requirements](#requirements), or run under `sudo -E`.
+**`Permission denied`.** The node exists, but your process isn't allowed to open it. Join the
+`render` group as in [Requirements](#requirements), or run under `sudo -E`.
 
-**`is the rknpu misc node`.** No render node is `rknpu` and `/dev/rknpu` is present, so the
-kernel was built with the misc-node driver, which the provider does not support (see
-[Driver support](#driver-support)). `rocket_open()` prints this instead of the scan.
+**`is the rknpu misc node`.** The kernel was built with the misc-node driver, which the provider
+doesn't support (see [Driver support](#driver-support)). `rocket_open()` prints this instead of the
+scan when no render node is `rknpu` and `/dev/rknpu` is present.
 
 **A driver name other than `rknpu`.** That node belongs to another driver, which is normal for
 the display subsystem. Check whether `rknpu` bound at all:
@@ -211,63 +213,63 @@ ls -d /sys/bus/platform/drivers/RKNPU/*              # the device it bound to, e
 sudo cat /sys/kernel/debug/rknpu/version
 ```
 
-If the driver bound and the scan still misses the node, open it directly:
+If the driver bound but the scan still misses the node, open it directly:
 
 ```sh
 ROCKET_DEV=/dev/dri/renderD129 sudo -E ./your-binary
 ```
 
 <details>
-<summary>Why two other common checks do not answer this</summary>
+<summary>Why two other common checks don't help</summary>
 
-`modinfo rknpu` reports the driver the kernel was built with. On a BSP kernel it reports
-`(builtin)` whichever way the probe went, so it cannot tell you the device is there.
+`modinfo rknpu` reports the driver the kernel was built with. On a BSP kernel it reports `(builtin)`
+whether or not the driver probed, so it can't tell you the device is there.
 
-`/sys/class/drm/renderD*/subsystem/version` reports the DRM core's version,
-`drm 1.1.0 20060810`. It is identical for every node on every machine and names no driver.
+`/sys/class/drm/renderD*/subsystem/version` reports the DRM core's version, `drm 1.1.0 20060810`.
+It's the same for every node on every machine, so it doesn't say which driver is behind the node.
 
-The three commands above report the device itself.
+The three commands above check the device itself.
 
 </details>
 
 ### Allocation refused
 
-A test failure that names an allocation is an [IOVA window](#terms) that cannot serve the
-request, and the arithmetic is unaffected. The `rknpu` driver maps every buffer, from every
-process, into one IOVA window. The suite's largest shapes ask for single buffers of a hundred
-megabytes and more.
+If a test failure mentions an allocation, the [IOVA window](#terms) couldn't serve the request. The
+arithmetic is unaffected. The `rknpu` driver maps every buffer, from every process, into one IOVA
+window. The suite's largest shapes ask for single buffers of a hundred megabytes and more.
 
-Confirm it:
+Check the kernel journal to confirm it:
 
 ```sh
 sudo journalctl -b -k | grep -i iova
 ```
 
-A refusal logs `RKNPU: failed to allocate IOVA: -12`. A reboot resets the window. Keep
-`RKNPU_IOVA_TIGHT` at its default of `1`, which stops a workload from consuming window space
-permanently ([`RKNPU_IOVA_TIGHT`](#rknpu_iova_tight) has the detail).
+A refusal logs `RKNPU: failed to allocate IOVA: -12`. Reboot to reset the window. Keep
+`RKNPU_IOVA_TIGHT` at its default of `1`, so that your workload doesn't use up window space
+permanently. See [`RKNPU_IOVA_TIGHT`](#rknpu_iova_tight) for the detail.
 
 <details>
 <summary>How fast the window fragments</summary>
 
-The window fragments over a board's uptime, so a large contiguous request can be refused while
-smaller ones still fit. A freshly booted board serves about 3.9 GB in buffers of any size from
-16 MB to 256 MB. The same board a day later served 35 buffers of 16 MB, one of 128 MB and none of
-192 MB [HW sweep].
+The window fragments over a board's uptime, so it can refuse a large contiguous request while
+smaller ones still fit. A freshly booted board serves about 3.9 GB in buffers of any size from 16 MB
+to 256 MB. A day later, the same board served 35 buffers of 16 MB, one of 128 MB and none of 192 MB
+[HW sweep].
 
-`librocketnpu`'s flash attention treats such a refusal as transient: it halves its group of
-heads and retries. Elsewhere a refusal fails the call.
+`librocketnpu`'s flash attention treats a refusal like this as temporary: it halves its group of
+heads and tries again. Anywhere else, the call fails.
 
 </details>
 
 ## Running whisper.cpp
 
-Steps 1 through 4 leave a `librocketnpu` that reaches the NPU through the `rknpu` driver. A
-frontend links that library and uses the same path, so a frontend built the ordinary way runs on
-the NPU unmodified. Steps 5 through 8 take a BSP board to stock `whisper.cpp` running its encoder
-on the NPU. They add one repository to the two above:
-[`ggml-rocket`](https://github.com/gregordinary/ggml-rocket), a `ggml` backend that an unmodified
-host loads through `GGML_BACKEND_PATH`.
+After steps 1 through 4, you have a `librocketnpu` that uses the NPU through the `rknpu` driver. A
+frontend links that library and uses the same path, so a frontend built the ordinary way runs on the
+NPU unmodified.
+
+Steps 5 through 8 get stock `whisper.cpp` running its encoder on the NPU. They add one more
+repository, [`ggml-rocket`](https://github.com/gregordinary/ggml-rocket), a `ggml` backend that an
+unmodified host loads through `GGML_BACKEND_PATH`.
 
 ### 5. whisper.cpp build
 
@@ -282,19 +284,19 @@ cmake --build whisper.cpp/build -j
 ./whisper.cpp/models/download-ggml-model.sh base.en
 ```
 
-`GGML_CPU_ARM_ARCH` is required here, because `GGML_BACKEND_DL=ON` forces `GGML_NATIVE=OFF`.
-The CPU backend then builds generic armv8 kernels without dotprod and fp16. Such a build runs at
-a fraction of the CPU's speed and inflates every NPU-against-CPU comparison taken afterwards. The
-run's own `system_info` line is the check: it reports `DOTPROD = 1 | FP16_VA = 1` when the flag
+Don't leave out `GGML_CPU_ARM_ARCH`. `GGML_BACKEND_DL=ON` forces `GGML_NATIVE=OFF`, so without it
+the CPU backend builds generic armv8 kernels that don't use dotprod or fp16. Such a build runs at a
+fraction of the CPU's speed, which makes the NPU look better than it is in every comparison you run.
+To check, look at the run's own `system_info` line: it says `DOTPROD = 1 | FP16_VA = 1` if the flag
 took effect.
 
-For a quantized model rather than the F16 `.en` models, add `-DGGML_CPU_REPACK=OFF`. Offload
-requires the weight in its original layout, so a repacked quantized weight runs on the CPU and
-the model completes with the NPU idle.
+If your model is quantized, unlike the F16 `.en` models, add `-DGGML_CPU_REPACK=OFF`. Offload needs
+the weight in its original layout. A repacked quantized weight runs on the CPU, so the model
+finishes with the NPU idle.
 
 ### 6. Backend build
 
-Build the backend against that host's own bundled `ggml`:
+Build the backend against the copy of `ggml` that comes with `whisper.cpp`:
 
 ```sh
 git clone https://github.com/gregordinary/ggml-rocket
@@ -309,23 +311,21 @@ cmake -S ggml-rocket -B build-ggml-rocket \
 cmake --build build-ggml-rocket -j
 ```
 
-`HOST_DIR` and `GGML_LIB_DIR` name that bundled `ggml`. A `.so` built against a different `ggml`
-checkout registers no device.
-The host's loader refuses a different `GGML_BACKEND_API_VERSION`, and the backend refuses a host
-whose op numbering moved.
+`HOST_DIR` and `GGML_LIB_DIR` point at that bundled `ggml`. If you build the `.so` against a
+different `ggml` checkout, it registers no device. The host's loader refuses a different
+`GGML_BACKEND_API_VERSION`, and the backend refuses a host whose op numbering has changed.
 
-`ROCKETNPU_DRIVER_NAME` is the name a frontend prints in its device listing, so it shows which
-kernel path is in use. Left unset, an external build reports `external submit provider`.
+`ROCKETNPU_DRIVER_NAME` is the name a frontend prints in its device listing, so you can see which
+kernel path is in use. If you leave it out, an external build reports `external submit provider`.
 
-`ggml-rocket` builds its own copy of `librocketnpu` from `ROCKETNPU_DIR` and passes the two
-provider settings down to it, so they are repeated here. The build from step 3 is the one the
-test suite in step 4 checks.
+`ggml-rocket` builds its own copy of `librocketnpu` from `ROCKETNPU_DIR` and passes the two provider
+settings to it, which is why they're repeated here. The test suite in step 4 checks the build from
+step 3, not this one.
 
 > [!CAUTION]
-> Without `ROCKETNPU_DIR`, an installed `rocketnpu` package (a `cmake --install`, typically under
-> `/usr/local`) takes precedence, and a stale install builds the backend against a driver library
-> nobody named. Set `ROCKETNPU_DIR` explicitly. The configure log names which of the two the build
-> used.
+> Always set `ROCKETNPU_DIR`. Without it, an installed `rocketnpu` package (a `cmake --install`,
+> typically under `/usr/local`) takes precedence, and a stale install builds the backend against a
+> driver library you didn't choose. The configure log says which of the two the build used.
 
 ### 7. A stock `whisper-cli` run
 
@@ -335,50 +335,49 @@ GGML_BACKEND_PATH=$PWD/build-ggml-rocket/libggml-rocket.so ROCKET_KACC=1 \
   -m whisper.cpp/models/ggml-base.en.bin -f audio.wav
 ```
 
-Run with `ROCKET_KACC=1`. Under `sudo`, use `sudo -E`: the plain form starts a fresh environment
-without `GGML_BACKEND_PATH`, and the run then loads no backend.
+Keep `ROCKET_KACC=1` set. If you run this under `sudo`, use `sudo -E`. Plain `sudo` starts a fresh
+environment without `GGML_BACKEND_PATH`, so the run doesn't load the backend.
 
 ### 8. Offload check
 
-Three lines show that the NPU ran. The first two report the device found and selected:
+Three lines show that the NPU ran. The first two say that the device was found and selected:
 
 ```
 load_backend: loaded ROCKET backend from .../libggml-rocket.so
 whisper_backend_init: using ROCKET backend
 ```
 
-`ROCKET_MM_PROFILE=1` adds the third, which reports work reaching the device:
+Set `ROCKET_MM_PROFILE=1` to add the third, which shows that work reached the device:
 
 ```
 ROCKET profile total(ms): pack=<ms> (packA=<ms> packB=<ms>) gen=<ms> sync=<ms> submit=<ms> wait=<ms> read=<ms> acc=<ms>  over <n> job-batches
 ```
 
 > [!CAUTION]
-> An op the backend declines runs on the CPU and still produces a complete, correct transcript.
-> A run that prints the first two lines and not the third ran its encoder on the CPU.
+> If the backend declines an op, the op runs on the CPU and you still get a complete, correct
+> transcript. A run that prints the first two lines but not the third ran its encoder on the CPU.
 
 ### Performance
 
-With the encoder on the NPU, whisper.cpp uses fewer CPU core-seconds, and the saving is larger
-than the wall-clock speedup. The process blocks on the NPU with its threads idle, so the CPU time
-freed exceeds the wall-clock time saved. On a 30 s clip, `base.en` runs 1.10x faster in
-wall-clock time than the CPU-only run and uses 17.4% fewer CPU core-seconds. A wall-clock ratio
-quoted as a CPU saving
-is wrong in either direction, depending on the clip.
+With the encoder on the NPU, whisper.cpp uses fewer CPU core-seconds, and the saving is larger than
+the wall-clock speedup. The process waits for the NPU with its threads idle, so it frees more CPU
+time than wall-clock time. On a 30 s clip, `base.en` runs 1.10x faster in wall-clock time than the
+CPU-only run and uses 17.4% fewer CPU core-seconds. Don't use a wall-clock ratio to estimate the CPU
+saving. It can be too high or too low, depending on the clip.
 
-Two measurements follow, and they answer different questions. In the first, each clip runs in
-its own process, so the model load is inside the figure. Across `tiny.en`, `base.en` and
-`small.en` at 3, 10, 30, 60 and 120 s, the NPU saves 16-50% of the CPU core-seconds.
+There are two measurements here. In the first, each clip runs in its own process, so the figure
+includes the model load. Across `tiny.en`, `base.en` and `small.en` at 3, 10, 30, 60 and 120 s, the
+NPU saves 16-50% of the CPU core-seconds.
 
-The saving rises with model size, and it is largest on short clips. Whisper pads every window to
-30 s whatever the audio holds, so a 3 s utterance costs a full encode and decodes almost nothing.
+The saving grows with model size, and it's largest on short clips. Whisper pads every window to 30 s
+however little audio is in it, so a 3 s utterance costs a full encode and decodes almost nothing.
 The encoder is the part that runs on the NPU.
 
-The realtime factor, seconds of audio per second of wall-clock time, is 3-33x for `tiny.en`,
-1.8-12.9x for `base.en` and 0.7-5.8x for `small.en` with the NPU. The clips below realtime are
-the short ones, where the fixed encode and the model load dominate.
+The realtime factor is seconds of audio per second of wall-clock time. With the NPU, it's 3-33x for
+`tiny.en`, 1.8-12.9x for `base.en` and 0.7-5.8x for `small.en`. The clips below realtime are the
+short ones, where the fixed encode and the model load dominate.
 
-The second measurement is the form a service has: the model loaded once, and the cost taken per
+The second measurement matches how a service runs: the model is loaded once, and the cost is per
 utterance of conversational audio. CPU core-seconds per utterance:
 
 | Model | Clip | CPU only | NPU | Saved |
@@ -390,9 +389,10 @@ utterance of conversational audio. CPU core-seconds per utterance:
 | `base.en` | 10 s | 8.37 | 4.89 | 42% |
 | `base.en` | 30 s | 9.44 | 6.17 | 35% |
 
-The model load is most of the difference between the two measurements. It is 129 ms for
-`tiny.en`, 173 ms for `base.en` and 333 ms for `small.en`, once per process. A CLI started per
-transmission incurs it every time and loses much of the saving, so keep the model loaded.
+Loading the model is most of the difference between the two measurements. It takes 129 ms for
+`tiny.en`, 173 ms for `base.en` and 333 ms for `small.en`, once per process. If you start a CLI for
+every transmission, it loads the model every time and loses much of the saving, so keep the model
+loaded.
 
 **Conditions:** RK3588 (Turing RK1), the `rknpu` 0.9.8 driver through this provider, NPU at the
 600 MHz request, measured 2026-08-24. whisper.cpp ran 4 threads on the A76 cores
@@ -403,8 +403,8 @@ the `rknpu` driver sets per operating point. Also the driver's default 1000 MHz 
 which a stock board runs and these figures did not.
 
 > [!NOTE]
-> Discard the warm-up run of a measurement: a cold run measures about 15% low. On a stock BSP
-> board, DDR also runs under `dmc_ondemand`, which slows a CPU-only run and not an NPU one. Pin
+> Discard the warm-up run when you measure, because a cold run measures about 15% low. On a stock
+> BSP board, DDR also runs under `dmc_ondemand`, which slows a CPU-only run but not an NPU one. Pin
 > the DDR and the CPU governors before comparing the two:
 >
 > ```sh
@@ -420,36 +420,36 @@ backend.
 
 ### Agreement with the CPU
 
-The NPU and the CPU round the encoder's arithmetic differently, so the two transcripts are close
-rather than identical. The audio decides whether a difference reaches the transcript. Both
-configurations are deterministic, and every repetition within one is byte-identical,
-so a difference between them comes from the arithmetic and not from a race.
+The NPU and the CPU round the encoder's arithmetic differently, so the two transcripts are close but
+not always identical. The audio decides whether you see a difference. Both configurations are
+deterministic, and every repetition within one is byte-identical, so a difference between them comes
+from the arithmetic and not from a race.
 
-On clean read speech the transcripts are identical, for all three models at every length tested.
-On degraded audio they are not. On a two-minute clip of hard conversational speech, `base.en`
-differs by 66 word-level edits, a 153-word NPU transcript against a 169-word CPU one. The
-differences run in both directions, and neither transcript is ground truth: both are plausible
-readings of ambiguous overlapping speech.
+On clean read speech, the transcripts are identical for all three models at every length tested. On
+degraded audio they aren't. On a two-minute clip of hard conversational speech, `base.en` differs by
+66 word-level edits, a 153-word NPU transcript against a 169-word CPU one. The differences go in
+both directions, and neither transcript is ground truth: both are plausible readings of ambiguous
+overlapping speech.
 
-The divergence compounds with length rather than staying local. A difference early in an
-autoregressive decode changes the prompt context for every window after it.
+The differences build up with length. An early one in an autoregressive decode changes the prompt
+context for every window after it.
 
 > [!NOTE]
-> Radio and telephony audio is degraded audio. Test agreement on audio like the deployment's: a
+> Radio and telephony audio is degraded audio. Test agreement on audio like your own, because a
 > benchmark on clean read speech shows identical transcripts and does not test the degraded case.
 
 ### Running as a service
 
-A transcription service keeps `whisper-server` loaded and posts it audio in chunks. OpenWebRX+
-(1.2.123 and later) does that. Every `chunkSeconds` of wall-clock time, 20 s by default, it posts
-the squelch-gated audio that arrived, as one 12 kHz WAV. It sends no other request field and
-reads `text` from the reply.
+A transcription service keeps `whisper-server` loaded and posts audio to it in chunks. OpenWebRX+
+(1.2.123 and later) works this way. Every `chunkSeconds` of wall-clock time, 20 s by default, it
+posts the squelch-gated audio that arrived, as one 12 kHz WAV. It doesn't send any other request
+field, and it reads `text` from the reply.
 
-The server's command-line defaults therefore decide every decode parameter, because the client
-sends none. Every request also costs one full encode, because whisper pads a window to 30 s
-whatever the chunk holds.
+The client doesn't send any decode parameters, so the server's command-line defaults decide all of
+them. Every request also costs one full encode, because whisper pads a window to 30 s however short
+the chunk is.
 
-`whisper-server` is built beside `whisper-cli` in step 5. Start it the way step 7 starts the CLI,
+Step 5 builds `whisper-server` as well as `whisper-cli`. Start it the way step 7 starts the CLI,
 pinned to the A76 cluster:
 
 ```sh
@@ -462,39 +462,38 @@ GGML_BACKEND_PATH=$PWD/build-ggml-rocket/libggml-rocket.so ROCKET_KACC=1 \
 Four settings decide the cost, and each is a rule rather than a tuned number:
 
 - **`-ac` (audio context).** Set it to 50 per second of the chunk plus 4 s, so the encoder covers
-  the audio and the silence after it. A 20 s chunk takes 1200, and a 30 s chunk keeps the default
-  of 1500, the whole window. Set to the chunk length itself, `-ac` halves the
-  encode and breaks the decoder. Every chunk transcribes correctly to the audio's end and then runs
-  on into a loop. The model never sees the silence that closes an utterance.
+  the audio and the silence after it. A 20 s chunk needs 1200, and a 30 s chunk keeps the default of
+  1500, the whole window. If you set `-ac` to the chunk length itself, it halves the encode but
+  breaks the decoder. Every chunk transcribes correctly to the end of the audio and then runs on
+  into a loop. The model never sees the silence that closes an utterance.
 - **`-nt` (no timestamps).** Averaged over three channel conditions (clean, 15 dB and 5 dB), it
   saves 12% of the CPU core-seconds, and 4% on the 15 dB channel in the table below. Its WER is
-  better on both noisy channels and 0.6 points worse on clean speech. With timestamps on, a
-  chunk whose last timestamp falls short of the audio's end has its remainder encoded again as a
-  second window. A 30 s chunk is cut mid-word at the window's edge, so most of them re-encode,
-  and a 30 s chunk requires `-nt`. Over the three conditions, plain 30 s chunks cost 13% more CPU
-  per second of audio than 20 s ones.
+  better on both noisy channels but 0.6 points worse on clean speech. With timestamps on, if a
+  chunk's last timestamp falls short of the end of the audio, the rest is encoded again as a second
+  window. A 30 s chunk is cut mid-word at the window's edge, so most of them re-encode. Always use
+  `-nt` with 30 s chunks: over the three conditions, plain ones cost 13% more CPU per second of
+  audio than 20 s ones.
 - **`temperature_inc=0`, sent as a request field.** It turns off the temperature fallback. The
-  fallback re-decodes a window the decoder is unsure of up to five more times, at about three
-  times a normal request's cost. The server's `-nf` flag is parsed and never applied. With `-nt` the
-  fallback rarely fires. Turning it off costs a small accuracy margin on the chunks it was
-  re-decoding, so the choice is a judgment call.
+  fallback re-decodes a window the decoder is unsure of up to five more times, at about three times
+  a normal request's cost. The server has an `-nf` flag for this, but it's parsed and never applied.
+  With `-nt` the fallback rarely fires. Turning it off costs a little accuracy on the chunks it was
+  re-decoding, so it's a judgment call.
 - **`-sns` (suppress non-speech tokens).** It costs nothing and improves accuracy on every channel
-  condition measured. On audio whisper cannot parse, it otherwise emits runs of bracket tokens and
+  condition measured. Without it, whisper emits runs of bracket tokens on audio it can't parse, and
   can loop on them for hundreds of tokens.
 
-Where the client cannot add a field, the server flag is one line away from working, in
-`examples/server/server.cpp`:
+If your client can't add a request field, a one-line change to `examples/server/server.cpp` makes
+the `-nf` flag work:
 
 ```diff
 -            wparams.temperature_inc  = params.temperature_inc;
 +            wparams.temperature_inc  = params.no_fallback ? 0.0f : params.temperature_inc;
 ```
 
-The table gives CPU core-seconds per second of channel time for `ggml-small`, on read speech
-through an SSB-shaped channel at 15 dB SNR. It is relative to the server's defaults on 20 s chunks
-with the NPU, which use 0.58x the CPU-only configuration's core-seconds. WER is against the
-LibriSpeech reference, on clean speech and on the 15 dB channel, and the chunk cuts set its
-minimum:
+The table gives CPU core-seconds per second of channel time for `ggml-small`, on read speech through
+an SSB-shaped channel at 15 dB SNR. The figures are relative to the NPU with the server's defaults
+on 20 s chunks, which uses 0.58x the CPU-only configuration's core-seconds. WER is against the
+LibriSpeech reference, on clean speech and on the 15 dB channel, and the chunk cuts set its minimum:
 
 | Configuration | CPU | Request | WER clean / 15 dB |
 |---|---:|---:|---|
@@ -507,27 +506,28 @@ minimum:
 | NPU, `-nt`, `temperature_inc=0`, 30 s chunks | 0.74 | 5.8 s | 5.3 / 19.0 |
 | NPU, defaults, 30 s chunks | 1.21 | 9.6 s | 5.8 / 14.0 |
 
-The two `-ac 1200` rows keep 20 s of latency and save 22-23% of the CPU core-seconds. The `-sns`
-row has the better WER on both sets. The 30 s row saves 26%, with the best clean-speech
-accuracy and a two- to five-point loss on the noisy channel, at 30 s of latency. Averaged over three channel conditions (clean,
-15 dB and 5 dB), the `-sns` row measures 0.70 and the 30 s row 0.65.
+The two `-ac 1200` rows keep 20 s of latency and save 22-23% of the CPU core-seconds. The `-sns` row
+has the better WER on both sets. The 30 s row with `-nt` saves 26% and has the best clean-speech
+accuracy. In return, it loses two to five points on the noisy channel and has 30 s of latency.
+Averaged over three channel conditions (clean, 15 dB and 5 dB), the `-sns` row measures 0.70 and
+that 30 s row 0.65.
 
-Two changes do not help:
+Two changes don't help:
 
-- **A quantized model.** `ggml-small-q8_0` takes 10% more CPU than F16. whisper.cpp leaves its
-  weight tensors unnamed, which keeps the quantized encoder off the backend's resident route, so
-  every request dequantizes the weights again.
-- **`-t 2`.** It saves 12% of the CPU core-seconds and makes each request half again as long,
-  with the same transcript. The saving costs latency.
+- **A quantized model.** `ggml-small-q8_0` takes 10% more CPU than F16. whisper.cpp doesn't name its
+  weight tensors, which keeps the quantized encoder off the backend's resident route. Every request
+  therefore dequantizes the weights again.
+- **`-t 2`.** It saves 12% of the CPU core-seconds but makes each request half again as long, with
+  the same transcript.
 
 **Conditions:** RK3588 (Turing RK1), the mainline `rocket` driver, NPU at ~816 MHz (the 600 MHz
 request), whisper.cpp master `eacbd82`, 4 threads on the A76 cores, CPU governor `performance`,
 `ROCKET_KACC=1`. Measured 2026-09-03 and 2026-09-04. The server is billed by its own CPU time per
 request.
 
-These settings are host-side, and the ranking holds through this provider. A second RK1 ran
-`6.1.172-vendor-rk35xx`, the `rknpu` 0.9.8 driver and whisper.cpp `d09f61a`. There, each
-configuration's ratio to the default NPU configuration is within 0.03 of the mainline one
+You can use the same settings with this provider: they're host-side, and the ranking is the same. A
+second RK1 ran `6.1.172-vendor-rk35xx`, the `rknpu` 0.9.8 driver and whisper.cpp `d09f61a`. There,
+each configuration's ratio to the default NPU configuration is within 0.03 of the mainline one
 [HW sweep 2026-09-26].
 
 #### Evidence
@@ -538,9 +538,9 @@ pinned at 2112 MHz.
 
 ## Other frontends
 
-Three other frontends reach the NPU by the same path: each links `librocketnpu`, which steps 1
-through 4 have already pointed at the `rknpu` driver. Those steps are unchanged in each case, and
-only the frontend build differs.
+Three other frontends use the NPU the same way. Each one links `librocketnpu`, which steps 1 through
+4 have already pointed at the `rknpu` driver. You keep those steps, and only the frontend build
+differs.
 
 [`ort-rocket`](https://github.com/gregordinary/ort-rocket) is an ONNX Runtime execution provider.
 Its build takes the same `ROCKETNPU_*` cache entries as the `tflite-rocket` build below. On
@@ -551,8 +551,8 @@ output tensor's MD5 matched [HW sweep].
 
 [`transcribe.cpp`](https://github.com/handy-computer/transcribe.cpp) (MIT) is a `ggml`-based
 multi-model speech-to-text library: Whisper, Parakeet, Canary, Granite Speech, Voxtral, SenseVoice
-and more. `GGML_BACKEND_PATH` is a `ggml` facility, so transcribe.cpp loads the backend the way
-`whisper.cpp` does. Steps 5 and 6 become:
+and more. `GGML_BACKEND_PATH` is a `ggml` feature, so transcribe.cpp loads the backend the same way
+`whisper.cpp` does. Replace steps 5 and 6 with:
 
 ```sh
 git clone https://github.com/handy-computer/transcribe.cpp
@@ -572,21 +572,22 @@ cmake -S ggml-rocket -B build-gr-transcribe \
 cmake --build build-gr-transcribe -j
 ```
 
-`GGML_CPU_ARM_ARCH` is required for the same reason as in step 5. `GGML_LIB_DIR` is this host's
-`build/ggml/src` rather than its `build/bin`, and the CPU module is found separately.
+`GGML_CPU_ARM_ARCH` is required for the same reason as in step 5. For this host, `GGML_LIB_DIR` is
+`build/ggml/src` rather than `build/bin`, and the CPU module is found separately.
 
-Two defects in transcribe.cpp's dynamic-backend loading need a workaround. Neither is in this
-provider, and neither reports itself as what it is:
+You need to work around two defects in transcribe.cpp's dynamic-backend loading. Neither is in this
+provider, and neither error points at its real cause:
 
-- The CLI registers dynamic backends only on its `--list-devices` path. A shared build then loads
-  no backend at all when it transcribes, and stops with `whisper: failed to initialize CPU
-  backend`. The fix is one call to `transcribe_init_backends_default()` before the model load in
-  `examples/cli/main.cpp`.
-- The backend scan reads only the directory the library itself sits in. The Arm CPU module is a
-  plain `libggml-cpu.so` elsewhere in the build, so run `cp build/bin/libggml-cpu.so build/src/`.
-  Without it only the NPU registers, and the run fails as above.
+- The CLI only registers dynamic backends on its `--list-devices` path. A shared build then loads no
+  backend at all when it transcribes, and stops with
+  `whisper: failed to initialize CPU backend`. To fix it, add one call to
+  `transcribe_init_backends_default()` before the model load in `examples/cli/main.cpp`.
+- The backend scan only reads the directory the library itself is in. The Arm CPU module is a plain
+  `libggml-cpu.so` elsewhere in the build, so run `cp build/bin/libggml-cpu.so build/src/`. Without
+  it, only the NPU registers, and the run fails as above.
 
-Then run it, with the module search path pointed at the build and the NPU supplied the same way:
+Then run it, with the module search path pointing at the build and the backend supplied the same
+way:
 
 ```sh
 cd transcribe.cpp
@@ -595,8 +596,8 @@ GGML_BACKEND_PATH=../build-gr-transcribe/libggml-rocket.so ROCKET_KACC=1 \
   ./build/bin/transcribe-cli -m <model>.gguf audio.wav
 ```
 
-Its device line is `whisper: using accel backend: ROCKET`. `ROCKET_MM_PROFILE=1` adds the same
-profile line as in step 8, which remains the only evidence that work reached the device.
+The device line to look for is `whisper: using accel backend: ROCKET`. `ROCKET_MM_PROFILE=1` adds
+the same profile line as in step 8, which is still the only evidence that work reached the device.
 `--list-devices` shows `kind=accel`, which places the NPU ahead of the CPU in its scheduler.
 
 | Configuration | Wall-clock time | CPU core-seconds |
@@ -605,9 +606,9 @@ profile line as in step 8, which remains the only evidence that work reached the
 | CPU only | 2.97 s | 21.70 |
 
 The NPU run is 1.58x faster in wall-clock time than the CPU-only run and uses 58.5% fewer CPU
-core-seconds, with identical transcripts. Both runs use this CLI's default of every core, the
-Cortex-A55 cores included. Its core-second figures are therefore roughly twice `whisper-cli`'s
-at four threads, so the ratio is not comparable to the tables above.
+core-seconds, with identical transcripts. Both runs use this CLI's default of every core, including
+the Cortex-A55 cores, so its core-second figures are roughly twice `whisper-cli`'s at four threads.
+Don't compare this ratio with the tables above.
 
 **Conditions:** RK3588 (Turing RK1), `6.1.115-vendor-rk35xx`, the `rknpu` 0.9.8 driver through
 this provider, `whisper-base.en-Q8_0`, an 11 s clip, every CPU core.
@@ -621,8 +622,8 @@ Each figure is the median of three interleaved runs.
 ### tflite-rocket
 
 [`tflite-rocket`](https://github.com/gregordinary/tflite-rocket) is a TensorFlow Lite external
-delegate: a `.so` that any TFLite host loads at runtime and runs against an unmodified `.tflite`
-model. It links `librocketnpu` directly, so steps 5 onward become one build:
+delegate: a `.so` that any TFLite host can load at runtime to run an unmodified `.tflite` model. It
+links `librocketnpu` directly, so one build replaces steps 5 onward:
 
 ```sh
 git clone https://github.com/gregordinary/tflite-rocket
@@ -634,13 +635,15 @@ cmake -S tflite-rocket -B build-tflite-rocket \
 cmake --build build-tflite-rocket -j
 ```
 
-`TFLITE_DIR` is a header root. The delegate is a classic C `TfLiteDelegate` and needs only
-`tensorflow/lite/core/c/{common,builtin_op_data}.h` plus `tensorflow/lite/builtin_ops.h`. The
-build also produces `libtflite_cshim.so`, which supplies the two TFLite C-API symbols the delegate
-binds at `dlopen`. Under a Python interpreter, `LD_PRELOAD` the shim. LiteRT (`ai_edge_litert`)
-does not export the symbols, and `tflite_runtime` loads its copies `RTLD_LOCAL`, where the
-delegate cannot see them. Without it the delegate stops at `undefined symbol:
-TfLiteIntArrayCreate`.
+`TFLITE_DIR` is a header root, the directory that contains `tensorflow/`. The delegate is a classic
+C `TfLiteDelegate` and only needs `tensorflow/lite/core/c/{common,builtin_op_data}.h` and
+`tensorflow/lite/builtin_ops.h`.
+
+The build also produces `libtflite_cshim.so`, which supplies the two TFLite C-API symbols the
+delegate binds at `dlopen`. If you load the delegate from Python, `LD_PRELOAD` the shim. LiteRT
+(`ai_edge_litert`) doesn't export the symbols, and `tflite_runtime` loads its copies `RTLD_LOCAL`,
+so the delegate can't see them. Without the shim, the delegate stops at
+`undefined symbol: TfLiteIntArrayCreate`.
 
 ```sh
 LD_PRELOAD=$PWD/build-tflite-rocket/libtflite_cshim.so python3 - <<'EOF'
@@ -654,10 +657,10 @@ EOF
 ```
 
 > [!CAUTION]
-> `OpResolverType.BUILTIN_WITHOUT_DEFAULT_DELEGATES` is required. It holds XNNPACK back, so the
+> Keep `OpResolverType.BUILTIN_WITHOUT_DEFAULT_DELEGATES`. It leaves XNNPACK out, so the
 > convolutions are offered to the external delegate first. Under the default resolver, XNNPACK
-> claims them and the model runs entirely on the CPU while its log still reports a delegate. The
-> delegate's `profile=1` option prints each convolution's route, which shows where it ran.
+> claims them and the model runs entirely on the CPU while its log still reports a delegate. To see
+> where each convolution ran, set the delegate's `profile=1` option, which prints its route.
 
 The two drivers give byte-identical detector outputs. On 2026-08-26 an MD5 over every output
 tensor of SSDLite-MobileDet and EfficientDet-Lite0 matched between the `rknpu` driver and the
@@ -666,11 +669,10 @@ mainline `rocket` driver [HW sweep]. It matched in the CPU-only, `native_int8=1`
 `nchw_resident=1`.
 
 Four concurrent detection processes, the form a multi-camera deployment takes, returned the
-single-process output hash on both drivers. Their aggregate throughput was 3.51x one process's
-here, against 3.61x on the mainline driver. Warm single-inference latency was within 2%: 202.1 ms
-against the mainline driver's 197.9 for MobileDet, and 299.6 against 293.6 for
-EfficientDet-Lite0. The workload is host-bound, and the two boards' CPUs differ by as much on
-their own.
+single-process output hash on both drivers. Together they ran at 3.51x one process's throughput
+here, against 3.61x on the mainline driver. Warm single-inference latency was about 2% higher here.
+MobileDet took 202.1 ms against the mainline driver's 197.9, and EfficientDet-Lite0 took 299.6
+against 293.6. The workload is host-bound, and the two boards' CPUs differ by as much on their own.
 
 **Conditions:** two RK3588 (Turing RK1) boards, one per driver, both NPUs at the 600 MHz request.
 The delegate was built on 2026-08-26 from the same sources on both.
@@ -686,40 +688,43 @@ delegate's `native_int8=1` takes by default, through this provider.
 | `ROCKET_DEV` | probe by driver name | Opens a specific node, for a board with more than one NPU or a test rig. |
 | `RKNPU_CORE_MASK` | `0` (the driver schedules cores) | Pins submits to one core: `1`, `2` or `4`, in decimal or `0x` hex. The provider logs any other value and lets the driver schedule. |
 | `ROCKET_BATCH_SUBMIT` | `1` (chained) | Read by `librocketnpu`, whose default on this provider is a [chained batch](#terms). `0`, or any value that does not parse as a positive integer (`on` included), issues one submit per register program. |
-| `RKNPU_IOVA_TIGHT` | `1` | `0` maps buffers through the kernel's generic IOVA path, which consumes IOVA window space permanently. The value parses as an integer, so `on` or `true` also turns it off. Requires `rknpu` 0.9.7, and [`RKNPU_IOVA_TIGHT`](#rknpu_iova_tight) has the detail. |
-| `RKNPU_BO_SENTINEL` | unset | Fills each new buffer with the given byte, in decimal or `0x` hex, so that an all-zero readback tells "the device wrote zeros" from "the device never wrote". Unset, buffers are filled with zeros while `RKNPU_IOVA_TIGHT` is on. |
+| `RKNPU_IOVA_TIGHT` | `1` | `0` maps buffers through the kernel's generic IOVA path, which consumes IOVA window space permanently. The value parses as an integer, so `on` or `true` also turns it off. Requires `rknpu` 0.9.7. See [`RKNPU_IOVA_TIGHT`](#rknpu_iova_tight) for the detail. |
+| `RKNPU_BO_SENTINEL` | unset | Fills each new buffer with the given byte, in decimal or `0x` hex. An all-zero readback then means the device wrote zeros, and a readback of that byte means it never wrote. If unset, buffers are filled with zeros while `RKNPU_IOVA_TIGHT` is on. |
 
 ### `RKNPU_IOVA_TIGHT`
 
-`RKNPU_IOVA_TIGHT=1` keeps a workload from consuming the IOVA window. The `rknpu` driver maps
-every buffer, from every process, through one IOMMU domain. Setting `RKNPU_IOVA_TIGHT=0` selects the
-kernel's generic mapping path, which consumes window space that the driver's path cannot reuse.
-The loss outlives the process. A reboot recovers it. So does an allocation on the generic path
-that the window refuses, which makes the kernel flush the space it cached [HW sweep 2026-08-26].
+Leave `RKNPU_IOVA_TIGHT` at `1` so that your workload doesn't use up the IOVA window. The `rknpu`
+driver maps every buffer, from every process, through one IOMMU domain. With `RKNPU_IOVA_TIGHT=0`,
+buffers use the kernel's generic mapping path, which consumes window space that the driver's path
+can't reuse.
 
-A single 2048-token prefill (Llama-3.2-3B F16, 153 s) on the generic path permanently costs the
-window 5-11 of the 31 buffers of 128 MiB it can serve. With `RKNPU_IOVA_TIGHT=1` the same run
-costs none. Throughput is the same either way: 39.90-41.39 tokens/s at 2048 tokens and 67.57 at
-512 in both configurations. The setting preserves allocation headroom and does not change speed
-[HW sweep].
+The space stays lost after the process exits, and a reboot recovers it. An allocation that the
+window refuses on the generic path recovers it too, because the kernel then flushes the space it
+cached [HW sweep 2026-08-26].
+
+On the generic path, a single 2048-token prefill (Llama-3.2-3B F16, 153 s) permanently costs the
+window 5-11 of the 31 buffers of 128 MiB it can serve. With `RKNPU_IOVA_TIGHT=1`, the same run costs
+none. Throughput is the same either way: 39.90-41.39 tokens/s at 2048 tokens and 67.57 at 512 in
+both configurations. The setting preserves allocation headroom but doesn't change speed [HW sweep].
 
 > [!CAUTION]
-> A stock RKNN userspace maps its buffers on the generic path. Beside one, this process can meet
-> `-ENOMEM` while the window still holds space it cannot use. Retry a large refused allocation at
-> a smaller size. `librocketnpu` does that only in its flash attention.
+> A stock RKNN userspace maps its buffers on the generic path. If you run one beside this provider,
+> an allocation here can fail with `-ENOMEM` while the window still has space this process cannot
+> use. Retry a large refused allocation at a smaller size. `librocketnpu` only does that in its
+> flash attention.
 
 > [!NOTE]
-> A board with unknown uptime can already have a fragmented window. Check the window before
-> trusting an allocation-sensitive measurement on one.
+> A board with unknown uptime can already have a fragmented window. Check the window before you
+> trust an allocation-sensitive measurement on one.
 
-The kernel-side mechanism, and the measurements that isolated it, are in the comment above
-`rknpu_iova_tight_flag()` in `src/rknpu_provider.c`.
+The comment above `rknpu_iova_tight_flag()` in `src/rknpu_provider.c` explains the kernel-side
+mechanism and gives the measurements that isolated it.
 
 ## Driver behavior
 
-Reference for readers tuning the defaults above or changing the provider. The `rknpu` uAPI
+This section is reference for tuning the defaults above or changing the provider. The `rknpu` uAPI
 differs from the mainline one in buffer identity, job structure and submit semantics. The table
-states each behavior and how the provider handles it.
+gives each behavior and how the provider handles it.
 
 | Behavior | The `rknpu` driver | The provider |
 |---|---|---|
@@ -799,8 +804,8 @@ Each figure is the best of five repetitions after three warm rounds.
 
 ## Measurement functions
 
-`include/rknpu_submit.h` declares three functions that reach measurements the `rknpu` uAPI has
-and the mainline one does not:
+`include/rknpu_submit.h` declares three functions for measurements that the `rknpu` uAPI has and the
+mainline one doesn't:
 
 - `rknpu_last_hw_elapse_ns()`: the hardware elapsed time of the last submit on a file
   descriptor. The driver stamps it as a `ktime` pair around the register-program commit, so it
@@ -811,7 +816,8 @@ and the mainline one does not:
 - `rknpu_action()`: the raw action ioctl behind the clock, voltage, IOMMU-domain, SRAM and
   DMA-counter queries.
 
-Query availability before planning a measurement. The driver configurations differ by part:
+Check that your part supports a measurement before you plan around it. The driver configurations
+differ by part:
 
 | Measurement | Parts whose `rknpu` configuration implements it |
 |---|---|
